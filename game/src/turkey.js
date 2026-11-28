@@ -1,8 +1,8 @@
-// Player turkey state and physics: auto-run, jump (coyote + buffer + variable
-// height), slide (low hitbox + fast-fall), speed burst, shield, hit/stumble
-// recovery, and HIDING in a haystack (hidden: frozen, only eyes + tail tip
-// show; moving or jumping breaks the hide).
-import { FIELD, TURKEY } from './config.js';
+// Player turkey state, physics, haystack hiding, cracked wishbone shield timer,
+// and solid one-way upper-route platform landings (butcher tables & hanging
+// kitchen/barn racks). Core jump/gravity/speed constants and 62px hitbox are
+// strictly unchanged from R3.
+import { FIELD, KIND, TURKEY } from './config.js';
 
 export const TURKEY_JUMP = 1;
 export const TURKEY_SLIDE = 2;
@@ -12,14 +12,21 @@ export const TURKEY_LAND = 16;
 export const TURKEY_HIDE = 32;
 export const TURKEY_REVEAL = 64;
 
+function isClimbablePlatform(kind) {
+  return kind === KIND.TABLE_PLATFORM || kind === KIND.RACK_PLATFORM;
+}
+
 export function createTurkey() {
-  const t = {
+  return {
     x: TURKEY.x,
     y: FIELD.groundY - TURKEY.height,
     vy: 0,
     width: TURKEY.width,
     height: TURKEY.height,
     onGround: true,
+    platformY: null,
+    onUpperRoute: false,
+    dropTimer: 0,
     sliding: false,
     slideTimer: 0,
     coyote: 0,
@@ -29,6 +36,7 @@ export function createTurkey() {
     invuln: 0,
     stumble: 0,
     shield: false,
+    shieldCrackedTimer: 0,
     runPhase: 0,
     wingFlap: 0,
     stepTimer: TURKEY.stepInterval,
@@ -36,7 +44,6 @@ export function createTurkey() {
     hidden: false,
     hideTimer: 0,
   };
-  return t;
 }
 
 export function resetTurkey(t) {
@@ -46,6 +53,9 @@ export function resetTurkey(t) {
   t.width = TURKEY.width;
   t.height = TURKEY.height;
   t.onGround = true;
+  t.platformY = null;
+  t.onUpperRoute = false;
+  t.dropTimer = 0;
   t.sliding = false;
   t.slideTimer = 0;
   t.coyote = 0;
@@ -55,6 +65,7 @@ export function resetTurkey(t) {
   t.invuln = 0;
   t.stumble = 0;
   t.shield = false;
+  t.shieldCrackedTimer = 0;
   t.runPhase = 0;
   t.wingFlap = 0;
   t.stepTimer = TURKEY.stepInterval;
@@ -71,8 +82,7 @@ export function turkeySpeedMult(t) {
 }
 
 export function turkeyHitbox(t, out) {
-  // Narrow hitbox (62px of the 92px sprite): the beak/tail feathers are not
-  // solid, and a wide box made jumps clip haystacks on the way down.
+  // Strictly preserved 62px forgiving core hitbox (92 - 30).
   out.x = t.x + 15;
   out.y = t.y + 5;
   out.width = t.width - 30;
@@ -81,7 +91,7 @@ export function turkeyHitbox(t, out) {
 }
 
 export function hideTurkey(t) {
-  if (!t || t.hidden || !t.onGround || t.caught) return false;
+  if (!t || t.hidden || !t.onGround || t.onUpperRoute || t.caught) return false;
   t.hidden = true;
   t.hideTimer = 2.6;
   t.sliding = false;
@@ -100,7 +110,46 @@ export function turkeyHidden(t) {
   return Boolean(t && t.hidden);
 }
 
-export function updateTurkey(t, dt, ctrl, harmless) {
+// Finds a solid one-way platform supporting the turkey's feet horizontally.
+export function supportingPlatform(t, entities) {
+  if (!entities || !Array.isArray(entities) || t.platformY === null) return null;
+  const footL = t.x + 20;
+  const footR = t.x + t.width - 20;
+  for (let i = 0; i < entities.length; i += 1) {
+    const e = entities[i];
+    if (!e.active || !isClimbablePlatform(e.kind)) continue;
+    if (Math.abs(e.y - t.platformY) <= 4 && footR > e.x + 6 && footL < e.x + e.w - 6) {
+      return e;
+    }
+  }
+  return null;
+}
+
+// One-way solid landing check onto elevated Butcher Tables and Hanging Racks.
+export function landOnPlatform(t, prevBottom, nextBottom, landH, entities) {
+  if (!entities || !Array.isArray(entities) || t.vy < 0 || t.dropTimer > 0) return false;
+  const footL = t.x + 20;
+  const footR = t.x + t.width - 20;
+  let landedPlat = null;
+  for (let i = 0; i < entities.length; i += 1) {
+    const e = entities[i];
+    if (!e.active || !isClimbablePlatform(e.kind)) continue;
+    if (footR <= e.x + 6 || footL >= e.x + e.w - 6) continue;
+    if (prevBottom <= e.y + 20 && nextBottom >= e.y) {
+      if (!landedPlat || e.y < landedPlat.y) landedPlat = e;
+    }
+  }
+  if (!landedPlat) return false;
+  t.y = landedPlat.y - landH;
+  t.height = landH;
+  t.vy = 0;
+  t.onGround = true;
+  t.platformY = landedPlat.y;
+  t.onUpperRoute = true;
+  return true;
+}
+
+export function updateTurkey(t, dt, ctrl, harmless, entities) {
   let flags = 0;
   if (harmless) {
     t.runPhase += dt * 11;
@@ -109,7 +158,9 @@ export function updateTurkey(t, dt, ctrl, harmless) {
     return 0;
   }
 
-  // Hidden: frozen in the haystack. Any jump / burst / slide input breaks cover.
+  if (t.shieldCrackedTimer > 0) t.shieldCrackedTimer = Math.max(0, t.shieldCrackedTimer - dt);
+  if (t.dropTimer > 0) t.dropTimer = Math.max(0, t.dropTimer - dt);
+
   if (t.hidden) {
     if (ctrl.jumpPressed || ctrl.burstHeld || ctrl.slideHeld) {
       revealTurkey(t);
@@ -124,6 +175,22 @@ export function updateTurkey(t, dt, ctrl, harmless) {
   if (t.invuln > 0) t.invuln = Math.max(0, t.invuln - dt);
   if (t.stumble > 0) t.stumble = Math.max(0, t.stumble - dt);
 
+  // If standing on an upper platform, verify the platform is still beneath the turkey.
+  if (t.onGround && t.platformY !== null) {
+    if (ctrl.slideHeld) {
+      // Intentional drop-down from upper platform back to the lower route.
+      t.onGround = false;
+      t.platformY = null;
+      t.onUpperRoute = false;
+      t.dropTimer = TURKEY.dropDuration;
+      t.vy = 140;
+    } else if (!supportingPlatform(t, entities)) {
+      t.onGround = false;
+      t.platformY = null;
+      t.onUpperRoute = false;
+    }
+  }
+
   if (t.onGround) t.coyote = TURKEY.coyote;
   else t.coyote = Math.max(0, t.coyote - dt);
 
@@ -131,18 +198,22 @@ export function updateTurkey(t, dt, ctrl, harmless) {
   else t.jumpBuf = Math.max(0, t.jumpBuf - dt);
 
   if (t.jumpBuf > 0 && t.coyote > 0) {
+    const surfaceY = t.platformY !== null ? t.platformY : FIELD.groundY;
     t.vy = TURKEY.jumpVel;
     t.onGround = false;
+    t.platformY = null;
+    t.onUpperRoute = false;
     t.coyote = 0;
     t.jumpBuf = 0;
     t.sliding = false;
     t.slideTimer = 0;
     t.height = TURKEY.height;
-    t.y = FIELD.groundY - t.height;
+    t.y = surfaceY - t.height;
     flags |= TURKEY_JUMP;
   }
 
   if (!t.onGround) {
+    const prevBottom = t.y + t.height;
     if (ctrl.slideHeld) {
       t.vy += TURKEY.fastFall * dt;
       t.slideTimer = TURKEY.minSlide;
@@ -152,11 +223,21 @@ export function updateTurkey(t, dt, ctrl, harmless) {
     t.vy += TURKEY.gravity * dt;
     t.y += t.vy * dt;
     const landH = ctrl.slideHeld || t.slideTimer > 0 ? TURKEY.slideHeight : TURKEY.height;
-    if (t.y + landH >= FIELD.groundY) {
+    const nextBottom = t.y + landH;
+
+    if (landOnPlatform(t, prevBottom, nextBottom, landH, entities)) {
+      flags |= TURKEY_LAND;
+      t.sliding = false;
+      t.slideTimer = 0;
+      t.height = TURKEY.height;
+      t.y = t.platformY - t.height;
+    } else if (nextBottom >= FIELD.groundY) {
       t.y = FIELD.groundY - landH;
       t.height = landH;
       t.vy = 0;
       t.onGround = true;
+      t.platformY = null;
+      t.onUpperRoute = false;
       flags |= TURKEY_LAND;
       if (ctrl.slideHeld || t.slideTimer > 0) {
         if (!t.sliding) flags |= TURKEY_SLIDE;
@@ -164,7 +245,8 @@ export function updateTurkey(t, dt, ctrl, harmless) {
       }
     }
   } else {
-    if (ctrl.slideHeld) {
+    const surfaceY = t.platformY !== null ? t.platformY : FIELD.groundY;
+    if (ctrl.slideHeld && t.platformY === null) {
       if (!t.sliding) flags |= TURKEY_SLIDE;
       t.sliding = true;
       t.slideTimer = Math.max(t.slideTimer, TURKEY.minSlide);
@@ -175,7 +257,7 @@ export function updateTurkey(t, dt, ctrl, harmless) {
       t.sliding = false;
     }
     t.height = t.sliding ? TURKEY.slideHeight : TURKEY.height;
-    t.y = FIELD.groundY - t.height;
+    t.y = surfaceY - t.height;
   }
 
   const canBurst = t.stumble <= 0 && (t.bursting ? t.burst > 0 : t.burst >= TURKEY.burstMin);

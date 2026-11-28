@@ -1,6 +1,6 @@
 // Pure WebAudio synthesizer: gobble, footsteps, jump whoosh, slide, pickup chimes,
-// oven sizzle, farmer shout, shield break, caught horn, win fanfare, hide rustle,
-// spotted sting, and mute toggle.
+// golden feather arpeggio, close-call ding, oven sizzle, farmer shout, shield
+// break, caught horn, win fanfare, hide rustle, spotted sting, and mute toggle.
 import { createRandom } from './random.js';
 
 export function createAudio() {
@@ -139,6 +139,18 @@ export function createAudio() {
     }
   }
 
+  function goldenFeather() {
+    const arp = [659.25, 880, 1174.66, 1567.98, 2093];
+    for (let i = 0; i < arp.length; i += 1) {
+      tone('triangle', arp[i], arp[i], i === 4 ? 0.34 : 0.11, 0.24, i * 0.055);
+    }
+  }
+
+  function closeCall() {
+    tone('sine', 1046.5, 1318.5, 0.09, 0.22, 0);
+    tone('triangle', 1567.98, 1760, 0.16, 0.24, 0.065);
+  }
+
   function sizzle() {
     noise('highpass', 3000, 4800, 0.9, 0.28, 0.22);
     noise('bandpass', 2200, 1400, 3, 0.16, 0.14, 0.07);
@@ -214,6 +226,8 @@ export function createAudio() {
     slide,
     burst,
     pickup,
+    goldenFeather,
+    closeCall,
     sizzle,
     shieldBreak,
     farmerShout,

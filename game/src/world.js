@@ -1,17 +1,18 @@
-// World rules and simulation state: parallax scroll, level scaling, stage-aware
-// obstacle/pickup spawning (farmyard -> barn -> kitchen), collisions, particles,
-// farmer chase/search/corner, haystack hiding, visible callouts, and the forest
-// gate escape at 1000m.
+// World simulation state: stage-aware farmyard/barn/kitchen spawning, solid
+// climbable upper routes (butcher tables & hanging racks), 3 high-risk Golden
+// Feathers, close-call combo detection, cracked wishbone shield recovery,
+// farmer chase/search/corner AI, haystack hiding, S-Rank & Feast Mode unlock.
 import {
-  EFFECTS, FEATHER_REFILL, FIELD, GOAL_METERS, KIND, LIVES, OBS_SPEC, PALETTE,
-  PARTICLE_POOL, POOL_SIZE, PX_PER_METER, SCORE, SPAWN, SPEED, TURKEY,
+  CLOSE_CALL, EFFECTS, FEATHER_REFILL, FIELD, GOAL_METERS, GOLDEN_FEATHER_MILESTONES,
+  GOLDEN_FEATHER_TOTAL, KIND, LIVES, OBS_SPEC, PALETTE, PARTICLE_POOL, POOL_SIZE,
+  POPUP_POOL, PX_PER_METER, SCORE, SHIELD_CRACK_DURATION, SPAWN, SPEED, TURKEY,
 } from './config.js';
 import { stageFor } from './stages.js';
 import { canHide, hideInHaystack } from './hide.js';
-import { emitFeatherBurst, screenShake, showCallout } from './effects.js';
+import { emitFeatherBurst, screenShake, showCallout, showCloseCallPopup } from './effects.js';
 import {
   createTurkey, resetTurkey, turkeyHitbox, turkeySpeedMult, updateTurkey,
-  TURKEY_BURST, TURKEY_HIDE, TURKEY_JUMP, TURKEY_LAND, TURKEY_REVEAL, TURKEY_SLIDE, TURKEY_STEP,
+  TURKEY_BURST, TURKEY_JUMP, TURKEY_LAND, TURKEY_REVEAL, TURKEY_SLIDE, TURKEY_STEP,
 } from './turkey.js';
 import {
   createFarmer, farmerGrab, onFarmerHit, onFarmerPickup, resetFarmer, startCorner,
@@ -34,17 +35,42 @@ export const EVENT_OVER = EVENT_CAUGHT | EVENT_ESCAPED;
 export const EVENT_HIDDEN = 4096;
 export const EVENT_SPOTTED = 8192;
 export const EVENT_CORNERED = 16384;
+export const EVENT_GOLDEN_FEATHER = 32768;
+export const EVENT_CLOSE_CALL = 65536;
 
 export const OUTCOME_NONE = 0;
 export const OUTCOME_CAUGHT = 1;
 export const OUTCOME_ESCAPED = 2;
 
 export function isPickup(kind) {
-  return kind >= KIND.CORN;
+  return kind >= KIND.CORN && kind <= KIND.GOLDEN_FEATHER;
+}
+
+export function isPlatform(kind) {
+  return kind === KIND.TABLE_PLATFORM || kind === KIND.RACK_PLATFORM;
 }
 
 function overlaps(a, b) {
   return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+}
+
+function boxGap(a, b) {
+  const dx = Math.max(0, Math.max(a.x - (b.x + b.width), b.x - (a.x + a.width)));
+  const dy = Math.max(0, Math.max(a.y - (b.y + b.height), b.y - (a.y + a.height)));
+  return Math.hypot(dx, dy);
+}
+
+export function computeEscapeRank(state) {
+  if (
+    state.goldenFeathers >= GOLDEN_FEATHER_TOTAL
+    || state.score >= 12000
+    || (state.lives === LIVES && state.closeCallCount >= 2)
+  ) {
+    return 'S';
+  }
+  if (state.score >= 8500 || state.goldenFeathers >= 2) return 'A';
+  if (state.score >= 5500) return 'B';
+  return 'C';
 }
 
 export function createWorld(random) {
@@ -52,11 +78,18 @@ export function createWorld(random) {
   const farmer = createFarmer();
   const entities = [];
   for (let i = 0; i < POOL_SIZE; i += 1) {
-    entities.push({ active: false, kind: 0, x: 0, y: 0, w: 0, h: 0, extraSpeed: 0, spin: 0, passed: false, sizzled: false, phase: 0 });
+    entities.push({
+      active: false, kind: 0, x: 0, y: 0, w: 0, h: 0, extraSpeed: 0, spin: 0,
+      passed: false, sizzled: false, phase: 0, minClearance: 999, trailLength: 0,
+    });
   }
   const particles = [];
   for (let i = 0; i < PARTICLE_POOL; i += 1) {
-    particles.push({ active: false, x: 0, y: 0, vx: 0, vy: 0, life: 0, maxLife: 1, size: 4, color: '#fff', kind: 0 });
+    particles.push({ active: false, x: 0, y: 0, vx: 0, vy: 0, life: 0, maxLife: 1, size: 4, color: '#fff', kind: 0, rot: 0, spin: 0 });
+  }
+  const popups = [];
+  for (let i = 0; i < POPUP_POOL; i += 1) {
+    popups.push({ active: false, x: 0, y: 0, text: '', color: '#ffe552', timer: 0, max: 1.55, scale: 1 });
   }
   const tBox = { x: 0, y: 0, width: 0, height: 0 };
   const eBox = { x: 0, y: 0, width: 0, height: 0 };
@@ -66,9 +99,14 @@ export function createWorld(random) {
     farmer,
     entities,
     particles,
+    popups,
     score: 0,
     pickupScore: 0,
     cornCount: 0,
+    goldenFeathers: 0,
+    goldenSpawned: 0,
+    closeCallCombo: 0,
+    closeCallCount: 0,
     lives: LIVES,
     level: 1,
     distance: 0,
@@ -79,6 +117,8 @@ export function createWorld(random) {
     spawnDist: 420,
     lastWishbone: -10,
     outcome: OUTCOME_NONE,
+    rank: 'B',
+    feastModeUnlocked: false,
     timeBonus: 0,
     livesBonus: 0,
     shake: 0,
@@ -88,6 +128,7 @@ export function createWorld(random) {
     callout: null,
     speedLinesTimer: 0,
     lastKitchenOvenM: -999,
+    lastUpperRouteM: -999,
     stage: 'farmyard',
   };
 
@@ -96,9 +137,14 @@ export function createWorld(random) {
     resetFarmer(farmer, turkey);
     for (let i = 0; i < entities.length; i += 1) entities[i].active = false;
     for (let i = 0; i < particles.length; i += 1) particles[i].active = false;
+    for (let i = 0; i < popups.length; i += 1) popups[i].active = false;
     state.score = 0;
     state.pickupScore = 0;
     state.cornCount = 0;
+    state.goldenFeathers = 0;
+    state.goldenSpawned = 0;
+    state.closeCallCombo = 0;
+    state.closeCallCount = 0;
     state.lives = LIVES;
     state.level = 1;
     state.distance = 0;
@@ -109,6 +155,8 @@ export function createWorld(random) {
     state.spawnDist = 380;
     state.lastWishbone = -10;
     state.outcome = OUTCOME_NONE;
+    state.rank = 'B';
+    state.feastModeUnlocked = false;
     state.timeBonus = 0;
     state.livesBonus = 0;
     state.shake = 0;
@@ -118,6 +166,7 @@ export function createWorld(random) {
     state.callout = null;
     state.speedLinesTimer = 0;
     state.lastKitchenOvenM = -999;
+    state.lastUpperRouteM = -999;
     state.stage = 'farmyard';
   }
 
@@ -140,6 +189,8 @@ export function createWorld(random) {
         p.size = size;
         p.color = color;
         p.kind = kind;
+        p.rot = random() * Math.PI * 2;
+        p.spin = (random() - 0.5) * 8;
         return;
       }
     }
@@ -168,13 +219,11 @@ export function createWorld(random) {
     e.passed = false;
     e.sizzled = false;
     e.phase = random() * Math.PI * 2;
+    e.minClearance = 999;
+    e.trailLength = kind === KIND.KNIFE_THROWN ? 145 : 0;
     return e;
   }
 
-  // Stage-aware obstacle pick: the kitchen is oven + knife country, the
-  // farmyard is fences + hay. Returns a KIND. Safety net: an oven picked
-  // outside the kitchen becomes a low fence (ovens are only jumpable at
-  // kitchen speed).
   function pickObstacleKind() {
     const stage = stageFor(state.distance);
     const bias = stage.obstacleBias;
@@ -196,17 +245,63 @@ export function createWorld(random) {
     return KIND.CORN;
   }
 
-  // Kitchen set piece: one big glowing oven + carving knives on the table,
-  // guaranteed every ~170m inside the kitchen so the oven is never a rumour.
+  // Optional solid one-way upper route (Butcher Table -> Hanging Rack / Barn
+  // Hayloft Catwalk) that never blocks the lower path while placing high-risk
+  // Golden Feathers above lower hazards & blazing kitchen ovens.
+  function spawnUpperRoute(baseX, withGoldenFeather) {
+    const tableSpec = OBS_SPEC[KIND.TABLE_PLATFORM];
+    const rackSpec = OBS_SPEC[KIND.RACK_PLATFORM];
+    const tableY = FIELD.groundY - tableSpec.h - tableSpec.yOff;
+    const rackY = FIELD.groundY - rackSpec.h - rackSpec.yOff;
+    spawnEntity(KIND.TABLE_PLATFORM, baseX, tableY, 0);
+    spawnEntity(KIND.RACK_PLATFORM, baseX + 255, rackY, 0);
+    spawnEntity(KIND.CORN, baseX + 90, tableY - 56, 0);
+    if (withGoldenFeather) {
+      const gf = OBS_SPEC[KIND.GOLDEN_FEATHER];
+      // Placed at rackY - 114 (y=146): effortlessly collected by running on the
+      // upper Hanging Rack (turkey head reaches y=164), unreachable from ground jumps.
+      spawnEntity(KIND.GOLDEN_FEATHER, baseX + 255 + rackSpec.w * 0.5 - gf.w * 0.5, rackY - 114, 0);
+      state.goldenSpawned += 1;
+    } else {
+      spawnEntity(KIND.FEATHER, baseX + 355, rackY - 56, 0);
+    }
+    state.lastUpperRouteM = state.distance;
+  }
+
+  function needsGoldenMilestone() {
+    return (
+      state.goldenSpawned < GOLDEN_FEATHER_TOTAL
+      && state.distance >= GOLDEN_FEATHER_MILESTONES[state.goldenSpawned]
+    );
+  }
+
+  // Kitchen set piece: blazing 160x110 oven + spaced chopping-block knife +
+  // optional upper butcher-table-to-hanging-rack climb for Golden Feathers.
   function spawnKitchenSet() {
-    const x = FIELD.width + 60;
-    const y = FIELD.groundY - OBS_SPEC[KIND.OVEN].h;
-    spawnEntity(KIND.OVEN, x, y, 0);
-    spawnEntity(KIND.KNIFE_GROUND, x + 330, FIELD.groundY - OBS_SPEC[KIND.KNIFE_GROUND].h, 0);
-    spawnEntity(KIND.KNIFE_THROWN, x + 480, FIELD.groundY - 90, 0);
-    spawnEntity(KIND.CORN, x + 150, FIELD.groundY - OBS_SPEC[KIND.OVEN].h - 60, 0);
+    const tableX = FIELD.width + 60;
+    const ovenX = tableX + 250;
+    const ovenSpec = OBS_SPEC[KIND.OVEN];
+    const tableSpec = OBS_SPEC[KIND.TABLE_PLATFORM];
+    const rackSpec = OBS_SPEC[KIND.RACK_PLATFORM];
+    const tableY = FIELD.groundY - tableSpec.h - tableSpec.yOff;
+    const rackY = FIELD.groundY - rackSpec.h - rackSpec.yOff;
+
+    spawnEntity(KIND.TABLE_PLATFORM, tableX, tableY, 0);
+    spawnEntity(KIND.RACK_PLATFORM, ovenX + 8, rackY, 0);
+    if (needsGoldenMilestone()) {
+      const gf = OBS_SPEC[KIND.GOLDEN_FEATHER];
+      spawnEntity(KIND.GOLDEN_FEATHER, ovenX + 8 + rackSpec.w * 0.5 - gf.w * 0.5, rackY - 114, 0);
+      state.goldenSpawned += 1;
+    } else {
+      spawnEntity(KIND.CORN, ovenX + 112, rackY - 56, 0);
+    }
+
+    spawnEntity(KIND.OVEN, ovenX, FIELD.groundY - ovenSpec.h, 0);
+    spawnEntity(KIND.KNIFE_GROUND, ovenX + 460, FIELD.groundY - OBS_SPEC[KIND.KNIFE_GROUND].h, 0);
     state.lastKitchenOvenM = state.distance;
-    state.spawnDist = 520 + random() * 160;
+    state.lastUpperRouteM = state.distance;
+    const runway = Math.max(SPAWN.floorGapPx, state.speed * 0.9);
+    state.spawnDist = (ovenX + 510 - tableX) + runway + random() * 140;
   }
 
   function spawnHaystack(x) {
@@ -215,33 +310,48 @@ export function createWorld(random) {
   }
 
   function spawnWave() {
-    // Kitchen set piece takes priority over a random wave in the kitchen.
-    if (stageFor(state.distance).kitchen && state.distance - state.lastKitchenOvenM > SPAWN.kitchenOvenEveryM) {
+    const stage = stageFor(state.distance);
+    if (stage.kitchen && state.distance - state.lastKitchenOvenM > SPAWN.kitchenOvenEveryM) {
       spawnKitchenSet();
       return;
     }
+
+    const x = FIELD.width + 60;
+    const goldenDue = needsGoldenMilestone();
+
+    // Guaranteed Golden Feather upper route in Barn/Kitchen or optional upper route.
+    if (
+      stage.id !== 'farmyard'
+      && (goldenDue || (state.distance - state.lastUpperRouteM > 95 && random() < (stage.kitchen ? SPAWN.upperRouteChanceKitchen : SPAWN.upperRouteChanceBarn)))
+    ) {
+      spawnUpperRoute(x, goldenDue);
+      // Fair lower-route hazard underneath the hanging rack (optional upper skip).
+      const groundKind = stage.kitchen ? KIND.KNIFE_GROUND : (random() < 0.5 ? KIND.FENCE_LOW : KIND.HAY);
+      const gSpec = OBS_SPEC[groundKind];
+      spawnEntity(groundKind, x + 310, FIELD.groundY - gSpec.h - (gSpec.yOff || 0), 0);
+      const runway = Math.max(SPAWN.floorGapPx, state.speed * 0.85);
+      state.spawnDist = 470 + runway + random() * 130;
+      return;
+    }
+
     const kind = pickObstacleKind();
     const spec = OBS_SPEC[kind];
-    const x = FIELD.width + 60;
     let y = FIELD.groundY - spec.h - (spec.yOff || 0);
-    let extra = spec.extraSpeed || 0;
-    // Thrown knives always fly LOW (ground-56): jumped over like a fence.
-    // A high knife sat exactly in the jump arc and hit jumping turkeys.
+    const extra = spec.extraSpeed || 0;
     if (kind === KIND.KNIFE_THROWN) y = FIELD.groundY - 56;
     spawnEntity(kind, x, y, extra);
 
-    // Density: a second obstacle in the same wave, so 3-5 obstacles are
-    // visible per screen instead of one lonely fence. The second one is
-    // ALWAYS a jump-over (low fence / hay) 320px behind the first: a second
-    // obstacle demanding a different response (slide vs jump) right after
-    // the first is not a challenge, it is a guaranteed hit. (480px was
-    // tried: it clusters with the next wave, whose gap starts at 380px.)
-    if (random() < 0.45) {
+    // Fairness invariant: second obstacle is ONLY a jump-over low fence or hay bale,
+    // spaced well past landing distance AND accounted for in next wave's spawnDist!
+    let tailOffset = spec.w;
+    if (random() < 0.45 && kind !== KIND.KNIFE_THROWN) {
       const kind2 = random() < 0.5 ? KIND.FENCE_LOW : KIND.HAY;
       const spec2 = OBS_SPEC[kind2];
-      const x2 = x + 320 + random() * 120;
+      const pairGap = Math.max(380, state.speed * 0.86) + random() * 110;
+      const x2 = x + spec.w + pairGap;
       const y2 = FIELD.groundY - spec2.h - (spec2.yOff || 0);
       spawnEntity(kind2, x2, y2, 0);
+      tailOffset = (x2 + spec2.w) - x;
     }
 
     if (random() < SPAWN.pickupChance) {
@@ -260,10 +370,20 @@ export function createWorld(random) {
       spawnEntity(pKind, px, py, 0);
     }
 
-    const safeMin = Math.max(SPAWN.floorGapPx, state.speed * 0.78);
+    const safeMin = Math.max(SPAWN.floorGapPx, state.speed * 0.88);
     const minGap = Math.max(safeMin, SPAWN.minGapPx - (state.level - 1) * SPAWN.levelGapDrop);
     const maxGap = Math.max(minGap + 120, SPAWN.maxGapPx - (state.level - 1) * (SPAWN.levelGapDrop + 8));
-    state.spawnDist = minGap + random() * (maxGap - minGap) + (extra > 0 ? 150 : 0);
+    state.spawnDist = tailOffset + minGap + random() * (maxGap - minGap) + (extra > 0 ? 180 : 0);
+  }
+
+  function recordCloseCall(hazard) {
+    state.closeCallCombo += 1;
+    state.closeCallCount += 1;
+    state.score += SCORE.closeCall;
+    const px = Math.max(180, Math.min(FIELD.width - 180, hazard.x + hazard.w * 0.5 + 36));
+    const py = Math.max(165, Math.min(hazard.y - 26, turkey.y - 16));
+    showCloseCallPopup(state, px, py, `CLOSE CALL +${SCORE.closeCall}!`, '#ffe84f');
+    emitBurst(px, hazard.y, 10, PALETTE.wishbone, 2, 160);
   }
 
   function step(dt, ctrl, harmless) {
@@ -274,11 +394,20 @@ export function createWorld(random) {
     if (state.callout && state.callout.timer > 0) state.callout.timer = Math.max(0, state.callout.timer - dt);
     if (state.speedLinesTimer > 0) state.speedLinesTimer = Math.max(0, state.speedLinesTimer - dt);
 
+    for (let i = 0; i < popups.length; i += 1) {
+      const pop = popups[i];
+      if (!pop.active) continue;
+      pop.timer -= dt;
+      pop.y -= 24 * dt;
+      if (pop.timer <= 0) pop.active = false;
+    }
+
     const wasHidden = turkey.hidden;
-    const tFlags = updateTurkey(turkey, dt, ctrl, harmless);
+    const tFlags = updateTurkey(turkey, dt, ctrl, harmless, entities);
+    const footY = turkey.platformY !== null ? turkey.platformY : FIELD.groundY;
     if (tFlags & TURKEY_JUMP) {
       events |= EVENT_JUMP;
-      emitBurst(turkey.x + 22, FIELD.groundY - 4, 5, PALETTE.dirt, 0, 90);
+      emitBurst(turkey.x + 22, footY - 4, 5, PALETTE.dirt, 0, 90);
     }
     if (tFlags & TURKEY_SLIDE) events |= EVENT_SLIDE;
     if (tFlags & TURKEY_BURST) {
@@ -287,11 +416,10 @@ export function createWorld(random) {
     }
     if (tFlags & TURKEY_STEP) {
       events |= EVENT_STEP;
-      emitParticle(turkey.x + 14, FIELD.groundY - 3, -90 - random() * 60, -25 - random() * 35, 0.28, 4, PALETTE.woodLight, 0);
+      emitParticle(turkey.x + 14, footY - 3, -90 - random() * 60, -25 - random() * 35, 0.28, 4, PALETTE.woodLight, 0);
     }
-    if (tFlags & TURKEY_LAND) emitBurst(turkey.x + 28, FIELD.groundY - 3, 4, PALETTE.woodLight, 0, 70);
+    if (tFlags & TURKEY_LAND) emitBurst(turkey.x + 28, footY - 3, 4, PALETTE.woodLight, 0, 70);
     if (tFlags & TURKEY_REVEAL && wasHidden && farmer.state === 'search') {
-      // Moved while the farmer was searching: SPOTTED!
       events |= EVENT_SPOTTED;
       showCallout(state, 'SPOTTED!');
       screenShake(state, 0.2);
@@ -305,7 +433,6 @@ export function createWorld(random) {
       emitParticle(turkey.x + 12, FIELD.groundY - 3, -120 - random() * 70, -20 - random() * 40, 0.26, 4, PALETTE.hay, 0);
     }
 
-    // Hide action: Down/S pressed near a haystack.
     if (!harmless && ctrl.hidePressed && !turkey.hidden && canHide(turkey, entities)) {
       hideInHaystack(turkey, farmer);
       events |= EVENT_HIDDEN;
@@ -343,18 +470,32 @@ export function createWorld(random) {
       if (e.kind === KIND.OVEN && random() < 0.35) {
         emitParticle(e.x + 16 + random() * (e.w - 32), e.y + 8, -state.speed * 0.25 + (random() - 0.5) * 40, -60 - random() * 70, 0.4, 3.5, PALETTE.flameGold, 0);
       }
-      if (e.x + e.w < -120) {
+      if (e.x + e.w < -160) {
         e.active = false;
         continue;
       }
-      if (harmless) continue;
-      // Hidden turkey is inside the haystack: no collisions at all.
-      if (turkey.hidden) continue;
+      if (harmless || turkey.hidden) continue;
+      if (isPlatform(e.kind)) continue;
+
+      const spec = OBS_SPEC[e.kind];
+      eBox.x = e.x + (spec.padX || 0);
+      eBox.y = e.y + (spec.padY || 0);
+      eBox.width = e.w - (spec.padX || 0) * 2;
+      eBox.height = e.h - (spec.padY || 0) * 2;
 
       if (!isPickup(e.kind)) {
+        if (e.x < turkey.x + turkey.width + 30 && e.x + e.w > turkey.x - 30) {
+          const gap = boxGap(tBox, eBox);
+          if (gap < e.minClearance) e.minClearance = gap;
+        }
         if (!e.passed && e.x + e.w < turkey.x) {
           e.passed = true;
-          state.score += SCORE.dodge;
+          if (turkey.invuln <= 0 && e.minClearance <= CLOSE_CALL.marginPx && e.minClearance > 0) {
+            recordCloseCall(e);
+            events |= EVENT_CLOSE_CALL;
+          } else {
+            state.score += SCORE.dodge;
+          }
         }
         if (e.kind === KIND.OVEN && !e.sizzled && e.x < turkey.x + 210 && e.x > turkey.x - 40) {
           e.sizzled = true;
@@ -362,21 +503,15 @@ export function createWorld(random) {
         }
       }
 
-      const spec = OBS_SPEC[e.kind];
-      eBox.x = e.x + (spec.padX || 0);
-      eBox.y = e.y + (spec.padY || 0);
-      eBox.width = e.w - (spec.padX || 0) * 2;
-      eBox.height = e.h - (spec.padY || 0) * 2;
       if (!overlaps(tBox, eBox)) continue;
 
-      // Haystack bounce: landing on TOP of a haystack (descending, feet
-      // within 30px of its top) bounces the turkey back up instead of
-      // hurting it — hay is soft, and it makes mistimed jumps forgiving
-      // instead of frame-perfect. A side impact still counts as a hit.
+      // Preserved haystack trampoline bounce fairness.
       if (e.kind === KIND.HAY && turkey.vy > 0 && (tBox.y + tBox.height) - eBox.y < 30) {
         turkey.vy = -560;
         turkey.y = eBox.y - turkey.height;
         turkey.onGround = false;
+        turkey.platformY = null;
+        turkey.onUpperRoute = false;
         turkey.sliding = false;
         emitBurst(turkey.x + 30, turkey.y + turkey.height, 6, PALETTE.hay, 0, 120);
         events |= EVENT_JUMP;
@@ -398,9 +533,18 @@ export function createWorld(random) {
           state.pickupScore += SCORE.feather;
           emitBurst(e.x + 15, e.y + 15, 8, PALETTE.turkeyTail[1], 1, 140);
           events |= EVENT_FEATHER;
+        } else if (e.kind === KIND.GOLDEN_FEATHER) {
+          state.goldenFeathers = Math.min(GOLDEN_FEATHER_TOTAL, state.goldenFeathers + 1);
+          turkey.burst = TURKEY.burstMax;
+          state.score += SCORE.goldenFeather;
+          state.pickupScore += SCORE.goldenFeather;
+          showCloseCallPopup(state, e.x + 24, e.y - 16, `GOLDEN FEATHER ${state.goldenFeathers}/${GOLDEN_FEATHER_TOTAL}!`, '#fff27a');
+          emitBurst(e.x + 24, e.y + 24, 16, PALETTE.goldMid, 2, 210);
+          events |= EVENT_GOLDEN_FEATHER;
         } else {
           const pts = turkey.shield ? SCORE.wishboneBonus : SCORE.wishbone;
           turkey.shield = true;
+          turkey.shieldCrackedTimer = 0;
           state.score += pts;
           state.pickupScore += pts;
           emitBurst(e.x + 16, e.y + 16, 12, PALETTE.wishbone, 2, 170);
@@ -409,14 +553,17 @@ export function createWorld(random) {
       } else if (turkey.shield) {
         e.active = false;
         turkey.shield = false;
+        turkey.shieldCrackedTimer = SHIELD_CRACK_DURATION;
         turkey.invuln = TURKEY.shieldInvuln;
         state.flash = 0.24;
         state.flashKind = 1;
-        emitBurst(turkey.x + 30, turkey.y + 26, 14, PALETTE.wishbone, 2, 200);
+        showCloseCallPopup(state, turkey.x + 48, turkey.y - 18, 'SHIELD CRACKED!', '#ffe47a');
+        emitBurst(turkey.x + 30, turkey.y + 26, 16, PALETTE.wishbone, 2, 210);
         events |= EVENT_SHIELD;
       } else if (turkey.invuln <= 0) {
         e.active = false;
         state.lives -= 1;
+        state.closeCallCombo = 0;
         turkey.invuln = TURKEY.invuln;
         turkey.stumble = TURKEY.stumble;
         turkey.bursting = false;
@@ -450,12 +597,11 @@ export function createWorld(random) {
     }
 
     if (state.outcome === OUTCOME_NONE) {
-      // Corner check: a wall ahead + farmer closing in behind = trapped.
-      if (!harmless && !turkey.hidden && farmer.state === 'chase' && farmer.gap < 26) {
+      if (!harmless && !turkey.hidden && !turkey.onUpperRoute && farmer.state === 'chase' && farmer.gap < 26) {
         let wallAhead = false;
         for (let i = 0; i < entities.length; i += 1) {
           const e = entities[i];
-          if (!e.active || isPickup(e.kind)) continue;
+          if (!e.active || isPickup(e.kind) || isPlatform(e.kind)) continue;
           if (e.x > turkey.x + turkey.width && e.x < turkey.x + 260) {
             wallAhead = true;
             break;
@@ -480,7 +626,10 @@ export function createWorld(random) {
         state.timeBonus = Math.max(0, Math.round((SCORE.timePar - state.elapsed) * SCORE.timeRate));
         state.livesBonus = state.lives * SCORE.lifeBonus;
         state.score += SCORE.escapeBonus + state.livesBonus + state.timeBonus;
-        emitBurst(turkey.x + 32, turkey.y + 20, 22, PALETTE.wishbone, 2, 240);
+        state.rank = computeEscapeRank(state);
+        state.feastModeUnlocked = state.rank === 'S' || state.goldenFeathers >= GOLDEN_FEATHER_TOTAL;
+        if (state.feastModeUnlocked) state.score += SCORE.feastModeBonus;
+        emitBurst(turkey.x + 32, turkey.y + 20, 24, PALETTE.wishbone, 2, 240);
         events |= EVENT_ESCAPED;
       }
     }
@@ -489,5 +638,5 @@ export function createWorld(random) {
   }
 
   reset();
-  return { state, reset, step, spawnHaystack, spawnKitchenSet };
+  return { state, reset, step, spawnHaystack, spawnKitchenSet, spawnUpperRoute };
 }
