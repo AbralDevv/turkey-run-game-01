@@ -3,9 +3,10 @@
 import { BEST_DIST_KEY, BEST_SCORE_KEY, GOAL_METERS, LIVES, STEP } from './config.js';
 import { createRandom } from './random.js';
 import {
-  createWorld, EVENT_BURST, EVENT_CAUGHT, EVENT_CORN, EVENT_ESCAPED, EVENT_FEATHER,
-  EVENT_HIT, EVENT_JUMP, EVENT_OVER, EVENT_SHIELD, EVENT_SIZZLE, EVENT_SLIDE,
-  EVENT_STEP, EVENT_WISHBONE, OUTCOME_ESCAPED,
+  createWorld, EVENT_BURST, EVENT_CAUGHT, EVENT_CORN, EVENT_CORNERED, EVENT_ESCAPED,
+  EVENT_FEATHER, EVENT_HIDDEN, EVENT_HIT, EVENT_JUMP, EVENT_OVER, EVENT_SHIELD,
+  EVENT_SIZZLE, EVENT_SLIDE, EVENT_SPOTTED, EVENT_STEP, EVENT_WISHBONE,
+  OUTCOME_ESCAPED,
 } from './world.js';
 import { ACTION_CONFIRM, ACTION_MUTE, ACTION_PAUSE, createInput } from './input.js';
 import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
@@ -13,7 +14,7 @@ import { createAudio } from './audio.js';
 import { stageShot } from './shots.js';
 
 const MAX_FRAME = 0.25;
-const IDLE_CTRL = { jumpPressed: false, jumpHeld: false, slideHeld: false, burstHeld: false };
+const IDLE_CTRL = { jumpPressed: false, jumpHeld: false, slideHeld: false, burstHeld: false, hidePressed: false };
 
 function pickDefaultSeed() {
   if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
@@ -87,7 +88,7 @@ function runGame() {
     announce(`Run started. Reach ${GOAL_METERS} metres. ${LIVES} lives.`);
   }
 
-  function endGame() {
+  function endGame(outcome) {
     screen = SCREEN_OVER;
     const dist = Math.floor(world.state.distance);
     let updated = false;
@@ -100,7 +101,7 @@ function runGame() {
       updated = true;
     }
     if (updated) saveBest(best);
-    if (world.state.outcome === OUTCOME_ESCAPED) {
+    if (outcome === OUTCOME_ESCAPED) {
       announce(`Escaped! Forest Gate reached. Score ${world.state.score}.`);
     } else {
       announce(`Caught at ${dist} metres. Score ${world.state.score}. Best ${best.dist} metres.`);
@@ -147,18 +148,30 @@ function runGame() {
     if (events & EVENT_FEATHER) audio.pickup('feather');
     if (events & EVENT_WISHBONE) audio.pickup('wishbone');
     if (events & EVENT_SIZZLE) audio.sizzle();
+    if (events & EVENT_HIDDEN) {
+      audio.hideRustle();
+      announce('Hidden in the haystack! Stay still until the farmer leaves.');
+    }
+    if (events & EVENT_SPOTTED) {
+      audio.spottedSting();
+      announce('Spotted! Run!');
+    }
+    if (events & EVENT_CORNERED) {
+      audio.farmerShout();
+      announce('Cornered! Jump or burst out!');
+    }
     if (events & EVENT_SHIELD) {
       audio.shieldBreak();
       announce('Wishbone shield blocked a hit.');
     }
     if (events & EVENT_ESCAPED) {
       audio.winFanfare();
-      endGame();
+      endGame(OUTCOME_ESCAPED);
       return;
     }
     if (events & EVENT_CAUGHT) {
       audio.caught();
-      endGame();
+      endGame(world.state.outcome);
       return;
     }
     if (events & EVENT_HIT) {

@@ -1,5 +1,7 @@
-// Player turkey state and physics: auto-run, jump (coyote + buffer + variable height),
-// slide (low hitbox + fast-fall), speed burst, shield, and hit/stumble recovery.
+// Player turkey state and physics: auto-run, jump (coyote + buffer + variable
+// height), slide (low hitbox + fast-fall), speed burst, shield, hit/stumble
+// recovery, and HIDING in a haystack (hidden: frozen, only eyes + tail tip
+// show; moving or jumping breaks the hide).
 import { FIELD, TURKEY } from './config.js';
 
 export const TURKEY_JUMP = 1;
@@ -7,6 +9,8 @@ export const TURKEY_SLIDE = 2;
 export const TURKEY_BURST = 4;
 export const TURKEY_STEP = 8;
 export const TURKEY_LAND = 16;
+export const TURKEY_HIDE = 32;
+export const TURKEY_REVEAL = 64;
 
 export function createTurkey() {
   const t = {
@@ -29,6 +33,8 @@ export function createTurkey() {
     wingFlap: 0,
     stepTimer: TURKEY.stepInterval,
     caught: false,
+    hidden: false,
+    hideTimer: 0,
   };
   return t;
 }
@@ -53,20 +59,45 @@ export function resetTurkey(t) {
   t.wingFlap = 0;
   t.stepTimer = TURKEY.stepInterval;
   t.caught = false;
+  t.hidden = false;
+  t.hideTimer = 0;
 }
 
 export function turkeySpeedMult(t) {
+  if (t.hidden) return 0;
   if (t.stumble > 0) return TURKEY.stumbleMult;
   if (t.bursting) return TURKEY.burstMult;
   return 1;
 }
 
 export function turkeyHitbox(t, out) {
-  out.x = t.x + 8;
+  // Narrow hitbox (62px of the 92px sprite): the beak/tail feathers are not
+  // solid, and a wide box made jumps clip haystacks on the way down.
+  out.x = t.x + 15;
   out.y = t.y + 5;
-  out.width = t.width - 14;
+  out.width = t.width - 30;
   out.height = t.height - 6;
   return out;
+}
+
+export function hideTurkey(t) {
+  if (!t || t.hidden || !t.onGround || t.caught) return false;
+  t.hidden = true;
+  t.hideTimer = 2.6;
+  t.sliding = false;
+  t.bursting = false;
+  return true;
+}
+
+export function revealTurkey(t) {
+  if (!t || !t.hidden) return false;
+  t.hidden = false;
+  t.hideTimer = 0;
+  return true;
+}
+
+export function turkeyHidden(t) {
+  return Boolean(t && t.hidden);
 }
 
 export function updateTurkey(t, dt, ctrl, harmless) {
@@ -76,6 +107,18 @@ export function updateTurkey(t, dt, ctrl, harmless) {
     t.wingFlap += dt * 8;
     t.y = FIELD.groundY - TURKEY.height - Math.abs(Math.sin(t.runPhase * 0.5)) * 4;
     return 0;
+  }
+
+  // Hidden: frozen in the haystack. Any jump / burst / slide input breaks cover.
+  if (t.hidden) {
+    if (ctrl.jumpPressed || ctrl.burstHeld || ctrl.slideHeld) {
+      revealTurkey(t);
+      flags |= TURKEY_REVEAL;
+    } else {
+      t.hideTimer = Math.max(0, t.hideTimer - dt);
+      if (t.hideTimer <= 0) revealTurkey(t);
+      return flags;
+    }
   }
 
   if (t.invuln > 0) t.invuln = Math.max(0, t.invuln - dt);

@@ -1,14 +1,22 @@
-// World rules and simulation state: parallax scroll, level scaling, fair obstacle/pickup
-// spawning, collisions, particles, farmer chase, and forest gate escape at 1000m.
+// World rules and simulation state: parallax scroll, level scaling, stage-aware
+// obstacle/pickup spawning (farmyard -> barn -> kitchen), collisions, particles,
+// farmer chase/search/corner, haystack hiding, visible callouts, and the forest
+// gate escape at 1000m.
 import {
-  FEATHER_REFILL, FIELD, GOAL_METERS, KIND, LIVES, OBS_SPEC, PALETTE,
+  EFFECTS, FEATHER_REFILL, FIELD, GOAL_METERS, KIND, LIVES, OBS_SPEC, PALETTE,
   PARTICLE_POOL, POOL_SIZE, PX_PER_METER, SCORE, SPAWN, SPEED, TURKEY,
 } from './config.js';
+import { stageFor } from './stages.js';
+import { canHide, hideInHaystack } from './hide.js';
+import { emitFeatherBurst, screenShake, showCallout } from './effects.js';
 import {
   createTurkey, resetTurkey, turkeyHitbox, turkeySpeedMult, updateTurkey,
-  TURKEY_BURST, TURKEY_JUMP, TURKEY_LAND, TURKEY_SLIDE, TURKEY_STEP,
+  TURKEY_BURST, TURKEY_HIDE, TURKEY_JUMP, TURKEY_LAND, TURKEY_REVEAL, TURKEY_SLIDE, TURKEY_STEP,
 } from './turkey.js';
-import { createFarmer, farmerGrab, onFarmerHit, onFarmerPickup, resetFarmer, updateFarmer } from './farmer.js';
+import {
+  createFarmer, farmerGrab, onFarmerHit, onFarmerPickup, resetFarmer, startCorner,
+  updateFarmer,
+} from './farmer.js';
 
 export const EVENT_JUMP = 1;
 export const EVENT_SLIDE = 2;
@@ -23,6 +31,9 @@ export const EVENT_SIZZLE = 512;
 export const EVENT_CAUGHT = 1024;
 export const EVENT_ESCAPED = 2048;
 export const EVENT_OVER = EVENT_CAUGHT | EVENT_ESCAPED;
+export const EVENT_HIDDEN = 4096;
+export const EVENT_SPOTTED = 8192;
+export const EVENT_CORNERED = 16384;
 
 export const OUTCOME_NONE = 0;
 export const OUTCOME_CAUGHT = 1;
@@ -74,6 +85,10 @@ export function createWorld(random) {
     flash: 0,
     flashKind: 0,
     gateX: 99999,
+    callout: null,
+    speedLinesTimer: 0,
+    lastKitchenOvenM: -999,
+    stage: 'farmyard',
   };
 
   function reset() {
@@ -100,6 +115,10 @@ export function createWorld(random) {
     state.flash = 0;
     state.flashKind = 0;
     state.gateX = turkey.x + GOAL_METERS * PX_PER_METER;
+    state.callout = null;
+    state.speedLinesTimer = 0;
+    state.lastKitchenOvenM = -999;
+    state.stage = 'farmyard';
   }
 
   function freeEntity() {
@@ -152,20 +171,18 @@ export function createWorld(random) {
     return e;
   }
 
+  // Stage-aware obstacle pick: the kitchen is oven + knife country, the
+  // farmyard is fences + hay. Returns a KIND. Safety net: an oven picked
+  // outside the kitchen becomes a low fence (ovens are only jumpable at
+  // kitchen speed).
   function pickObstacleKind() {
+    const stage = stageFor(state.distance);
+    const bias = stage.obstacleBias;
     const r = random();
-    const lv = state.level;
-    const thrownP = Math.min(0.24, 0.1 + (lv - 1) * 0.03);
-    const highP = thrownP + 0.18;
-    const ovenP = highP + 0.17;
-    const hayP = ovenP + 0.17;
-    const knifeP = hayP + 0.14;
-    if (r < thrownP) return KIND.KNIFE_THROWN;
-    if (r < highP) return KIND.FENCE_HIGH;
-    if (r < ovenP) return KIND.OVEN;
-    if (r < hayP) return KIND.HAY;
-    if (r < knifeP) return KIND.KNIFE_GROUND;
-    return KIND.FENCE_LOW;
+    if (r < bias.oven) return stage.kitchen ? KIND.OVEN : KIND.FENCE_LOW;
+    if (r < bias.oven + bias.knife) return random() < 0.55 ? KIND.KNIFE_THROWN : KIND.KNIFE_GROUND;
+    if (r < bias.oven + bias.knife + bias.hay) return KIND.HAY;
+    return random() < 0.72 ? KIND.FENCE_LOW : KIND.FENCE_HIGH;
   }
 
   function pickPickupKind() {
@@ -179,17 +196,53 @@ export function createWorld(random) {
     return KIND.CORN;
   }
 
+  // Kitchen set piece: one big glowing oven + carving knives on the table,
+  // guaranteed every ~170m inside the kitchen so the oven is never a rumour.
+  function spawnKitchenSet() {
+    const x = FIELD.width + 60;
+    const y = FIELD.groundY - OBS_SPEC[KIND.OVEN].h;
+    spawnEntity(KIND.OVEN, x, y, 0);
+    spawnEntity(KIND.KNIFE_GROUND, x + 330, FIELD.groundY - OBS_SPEC[KIND.KNIFE_GROUND].h, 0);
+    spawnEntity(KIND.KNIFE_THROWN, x + 480, FIELD.groundY - 90, 0);
+    spawnEntity(KIND.CORN, x + 150, FIELD.groundY - OBS_SPEC[KIND.OVEN].h - 60, 0);
+    state.lastKitchenOvenM = state.distance;
+    state.spawnDist = 520 + random() * 160;
+  }
+
+  function spawnHaystack(x) {
+    const spec = OBS_SPEC[KIND.HAY];
+    return spawnEntity(KIND.HAY, x, FIELD.groundY - spec.h, 0);
+  }
+
   function spawnWave() {
+    // Kitchen set piece takes priority over a random wave in the kitchen.
+    if (stageFor(state.distance).kitchen && state.distance - state.lastKitchenOvenM > SPAWN.kitchenOvenEveryM) {
+      spawnKitchenSet();
+      return;
+    }
     const kind = pickObstacleKind();
     const spec = OBS_SPEC[kind];
     const x = FIELD.width + 60;
     let y = FIELD.groundY - spec.h - (spec.yOff || 0);
     let extra = spec.extraSpeed || 0;
-    if (kind === KIND.KNIFE_THROWN) {
-      const high = random() < 0.62;
-      y = FIELD.groundY - (high ? 66 : 34);
-    }
+    // Thrown knives always fly LOW (ground-56): jumped over like a fence.
+    // A high knife sat exactly in the jump arc and hit jumping turkeys.
+    if (kind === KIND.KNIFE_THROWN) y = FIELD.groundY - 56;
     spawnEntity(kind, x, y, extra);
+
+    // Density: a second obstacle in the same wave, so 3-5 obstacles are
+    // visible per screen instead of one lonely fence. The second one is
+    // ALWAYS a jump-over (low fence / hay) 320px behind the first: a second
+    // obstacle demanding a different response (slide vs jump) right after
+    // the first is not a challenge, it is a guaranteed hit. (480px was
+    // tried: it clusters with the next wave, whose gap starts at 380px.)
+    if (random() < 0.45) {
+      const kind2 = random() < 0.5 ? KIND.FENCE_LOW : KIND.HAY;
+      const spec2 = OBS_SPEC[kind2];
+      const x2 = x + 320 + random() * 120;
+      const y2 = FIELD.groundY - spec2.h - (spec2.yOff || 0);
+      spawnEntity(kind2, x2, y2, 0);
+    }
 
     if (random() < SPAWN.pickupChance) {
       const pKind = pickPickupKind();
@@ -218,24 +271,46 @@ export function createWorld(random) {
     state.elapsed += dt;
     if (state.shake > 0) state.shake = Math.max(0, state.shake - dt);
     if (state.flash > 0) state.flash = Math.max(0, state.flash - dt);
+    if (state.callout && state.callout.timer > 0) state.callout.timer = Math.max(0, state.callout.timer - dt);
+    if (state.speedLinesTimer > 0) state.speedLinesTimer = Math.max(0, state.speedLinesTimer - dt);
 
+    const wasHidden = turkey.hidden;
     const tFlags = updateTurkey(turkey, dt, ctrl, harmless);
     if (tFlags & TURKEY_JUMP) {
       events |= EVENT_JUMP;
       emitBurst(turkey.x + 22, FIELD.groundY - 4, 5, PALETTE.dirt, 0, 90);
     }
     if (tFlags & TURKEY_SLIDE) events |= EVENT_SLIDE;
-    if (tFlags & TURKEY_BURST) events |= EVENT_BURST;
+    if (tFlags & TURKEY_BURST) {
+      events |= EVENT_BURST;
+      state.speedLinesTimer = 0.5;
+    }
     if (tFlags & TURKEY_STEP) {
       events |= EVENT_STEP;
       emitParticle(turkey.x + 14, FIELD.groundY - 3, -90 - random() * 60, -25 - random() * 35, 0.28, 4, PALETTE.woodLight, 0);
     }
     if (tFlags & TURKEY_LAND) emitBurst(turkey.x + 28, FIELD.groundY - 3, 4, PALETTE.woodLight, 0, 70);
+    if (tFlags & TURKEY_REVEAL && wasHidden && farmer.state === 'search') {
+      // Moved while the farmer was searching: SPOTTED!
+      events |= EVENT_SPOTTED;
+      showCallout(state, 'SPOTTED!');
+      screenShake(state, 0.2);
+      farmer.state = 'chase';
+      farmer.gap = Math.max(0, farmer.gap - 12);
+    }
     if (!harmless && turkey.bursting && random() < 0.45) {
       emitParticle(turkey.x + 4, turkey.y + 18 + random() * 24, -180 - random() * 100, -30 + random() * 60, 0.35, 5, PALETTE.turkeyTail[2], 1);
     }
     if (!harmless && turkey.sliding && random() < 0.4) {
       emitParticle(turkey.x + 12, FIELD.groundY - 3, -120 - random() * 70, -20 - random() * 40, 0.26, 4, PALETTE.hay, 0);
+    }
+
+    // Hide action: Down/S pressed near a haystack.
+    if (!harmless && ctrl.hidePressed && !turkey.hidden && canHide(turkey, entities)) {
+      hideInHaystack(turkey, farmer);
+      events |= EVENT_HIDDEN;
+      showCallout(state, 'HIDDEN!');
+      emitFeatherBurst(state, turkey.x + 40, turkey.y + 30, 8);
     }
 
     const baseSpeed = Math.min(SPEED.max, SPEED.base + (state.level - 1) * SPEED.perLevel);
@@ -244,6 +319,7 @@ export function createWorld(random) {
     if (!harmless) {
       state.distance = Math.min(GOAL_METERS, state.scrollX / PX_PER_METER);
       state.level = Math.min(6, 1 + Math.floor(state.distance / 165));
+      state.stage = stageFor(state.distance).id;
       const m = Math.floor(state.distance);
       if (m > state.lastMeter) {
         state.score += m - state.lastMeter;
@@ -272,6 +348,8 @@ export function createWorld(random) {
         continue;
       }
       if (harmless) continue;
+      // Hidden turkey is inside the haystack: no collisions at all.
+      if (turkey.hidden) continue;
 
       if (!isPickup(e.kind)) {
         if (!e.passed && e.x + e.w < turkey.x) {
@@ -290,6 +368,20 @@ export function createWorld(random) {
       eBox.width = e.w - (spec.padX || 0) * 2;
       eBox.height = e.h - (spec.padY || 0) * 2;
       if (!overlaps(tBox, eBox)) continue;
+
+      // Haystack bounce: landing on TOP of a haystack (descending, feet
+      // within 30px of its top) bounces the turkey back up instead of
+      // hurting it — hay is soft, and it makes mistimed jumps forgiving
+      // instead of frame-perfect. A side impact still counts as a hit.
+      if (e.kind === KIND.HAY && turkey.vy > 0 && (tBox.y + tBox.height) - eBox.y < 30) {
+        turkey.vy = -560;
+        turkey.y = eBox.y - turkey.height;
+        turkey.onGround = false;
+        turkey.sliding = false;
+        emitBurst(turkey.x + 30, turkey.y + turkey.height, 6, PALETTE.hay, 0, 120);
+        events |= EVENT_JUMP;
+        continue;
+      }
 
       if (isPickup(e.kind)) {
         e.active = false;
@@ -328,7 +420,7 @@ export function createWorld(random) {
         turkey.invuln = TURKEY.invuln;
         turkey.stumble = TURKEY.stumble;
         turkey.bursting = false;
-        state.shake = 0.34;
+        state.shake = EFFECTS.shakeHit;
         state.flash = 0.28;
         state.flashKind = 0;
         onFarmerHit(farmer);
@@ -354,13 +446,32 @@ export function createWorld(random) {
       p.x += p.vx * dt;
       p.y += p.vy * dt;
       p.vy += (p.kind === 1 ? 260 : 420) * dt;
+      if (p.spin) p.rot = (p.rot || 0) + p.spin * dt;
     }
 
     if (state.outcome === OUTCOME_NONE) {
+      // Corner check: a wall ahead + farmer closing in behind = trapped.
+      if (!harmless && !turkey.hidden && farmer.state === 'chase' && farmer.gap < 26) {
+        let wallAhead = false;
+        for (let i = 0; i < entities.length; i += 1) {
+          const e = entities[i];
+          if (!e.active || isPickup(e.kind)) continue;
+          if (e.x > turkey.x + turkey.width && e.x < turkey.x + 260) {
+            wallAhead = true;
+            break;
+          }
+        }
+        if (wallAhead) {
+          startCorner(farmer);
+          events |= EVENT_CORNERED;
+          showCallout(state, 'CORNERED!');
+          emitFeatherBurst(state, turkey.x + 40, turkey.y + 20, 10);
+        }
+      }
       if (updateFarmer(farmer, turkey, dt, state.level, harmless)) {
         turkey.caught = true;
         state.outcome = OUTCOME_CAUGHT;
-        state.shake = 0.36;
+        state.shake = EFFECTS.shakeCaught;
         emitBurst(turkey.x + 24, turkey.y + 24, 16, PALETTE.turkeyTail[1], 1, 220);
         events |= EVENT_CAUGHT;
       } else if (!harmless && state.distance >= GOAL_METERS) {
@@ -378,5 +489,5 @@ export function createWorld(random) {
   }
 
   reset();
-  return { state, reset, step };
+  return { state, reset, step, spawnHaystack, spawnKitchenSet };
 }

@@ -1,4 +1,5 @@
 // Keyboard and pointer/touch input: jump (Space/Up/W/click), slide (Down/S/swipe-down),
+// hide (Down/S pressed near a haystack — hidePressed edge, world.js decides),
 // burst (Shift/right-click/swipe-right), pause (P/Esc), mute (M), confirm (Space/Enter/click).
 
 export const ACTION_CONFIRM = 1;
@@ -19,6 +20,7 @@ export function createInput(target) {
   let pointerSlide = false;
   let pointerBurst = false;
   let jumpQueued = false;
+  let hideQueued = false;
   let actions = 0;
 
   let activePointer = null;
@@ -44,6 +46,7 @@ export function createInput(target) {
     }
     if (SLIDE_KEYS.has(e.code)) {
       slideKey = true;
+      if (!e.repeat) hideQueued = true;
       used = true;
     }
     if (BURST_KEYS.has(e.code)) {
@@ -120,7 +123,7 @@ export function createInput(target) {
   window.addEventListener('pointerup', onPointerEnd);
   window.addEventListener('pointercancel', onPointerEnd);
 
-  const out = { jumpPressed: false, jumpHeld: false, slideHeld: false, burstHeld: false };
+  const out = { jumpPressed: false, jumpHeld: false, slideHeld: false, burstHeld: false, hidePressed: false };
 
   return {
     takeActions() {
@@ -134,6 +137,8 @@ export function createInput(target) {
       out.jumpHeld = jumpKey || pointerJump;
       out.slideHeld = slideKey || pointerSlide;
       out.burstHeld = burstKey || pointerBurst;
+      out.hidePressed = hideQueued;
+      hideQueued = false;
       return out;
     },
     clearJump() {

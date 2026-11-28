@@ -1,7 +1,8 @@
-// Tuning constants, entity dimensions, and dynamic afternoon-to-dusk palette.
-// Playfield is 1280x720 logical pixels; renderer scales to fit any viewport.
-
-export const FIELD = { width: 1280, height: 720, groundY: 590 };
+// Tuning constants, entity dimensions, stage ranges, and dynamic
+// afternoon-to-dusk palette. Playfield is 1280x720 logical pixels; the ground
+// band is 250px tall (groundY 470) so the sky no longer eats 60% of the frame
+// and the turkey (92x96) and farmer (1.5x) read at 256x144 thumbnail size.
+export const FIELD = { width: 1280, height: 720, groundY: 470 };
 export const STEP = 1 / 60;
 export const GOAL_METERS = 1000;
 export const PX_PER_METER = 26;
@@ -16,10 +17,10 @@ export const SPEED = {
 
 export const TURKEY = {
   x: 380,
-  width: 58,
-  height: 60,
-  slideHeight: 32,
-  jumpVel: -775,
+  width: 92,
+  height: 96,
+  slideHeight: 52,
+  jumpVel: -880,
   gravity: 2150,
   fastFall: 1650,
   coyote: 0.09,
@@ -40,6 +41,7 @@ export const TURKEY = {
 };
 
 export const FARMER = {
+  scale: 1.5,
   startGap: 68,
   maxGap: 100,
   warnGap: 34,
@@ -48,20 +50,21 @@ export const FARMER = {
   grabOffset: 30,
   baseCreep: 1.05,
   levelCreep: 0.34,
-  burstPush: 16,
-  hitDrop: 25,
-  stumbleCreep: 11,
+  burstPush: 20,
+  hitDrop: 18,
+  stumbleCreep: 7,
   pickupPush: 3.5,
   titleGap: 48,
 };
 
 export const SPAWN = {
-  minGapPx: 330,
+  minGapPx: 380,
   maxGapPx: 560,
-  levelGapDrop: 28,
-  floorGapPx: 255,
+  levelGapDrop: 24,
+  floorGapPx: 320,
   pickupChance: 0.68,
   gateQuietMeters: 45,
+  kitchenOvenEveryM: 170,
 };
 
 export const SCORE = {
@@ -93,16 +96,26 @@ export const KIND = {
 };
 
 export const OBS_SPEC = {
-  [KIND.FENCE_LOW]: { w: 50, h: 52, yOff: 0, padX: 8, padY: 6 },
-  [KIND.FENCE_HIGH]: { w: 68, h: 80, yOff: 44, padX: 8, padY: 4 },
-  [KIND.HAY]: { w: 68, h: 56, yOff: 0, padX: 10, padY: 8 },
-  [KIND.OVEN]: { w: 74, h: 70, yOff: 0, padX: 10, padY: 8 },
-  [KIND.KNIFE_GROUND]: { w: 26, h: 54, yOff: 0, padX: 5, padY: 6 },
-  [KIND.KNIFE_THROWN]: { w: 54, h: 22, yOff: 44, padX: 6, padY: 4, extraSpeed: 210 },
-  [KIND.CORN]: { w: 30, h: 36, padX: -4, padY: -4 },
-  [KIND.FEATHER]: { w: 32, h: 30, padX: -4, padY: -4 },
-  [KIND.WISHBONE]: { w: 34, h: 34, padX: -4, padY: -4 },
+  [KIND.FENCE_LOW]: { w: 72, h: 78, yOff: 0, padX: 8, padY: 6 },
+  [KIND.FENCE_HIGH]: { w: 96, h: 120, yOff: 44, padX: 8, padY: 6 },
+  [KIND.HAY]: { w: 96, h: 80, yOff: 0, padX: 12, padY: 8 },
+  [KIND.OVEN]: { w: 160, h: 110, yOff: 0, padX: 16, padY: 8 },
+  [KIND.KNIFE_GROUND]: { w: 48, h: 72, yOff: 0, padX: 6, padY: 6 },
+  [KIND.KNIFE_THROWN]: { w: 90, h: 36, yOff: 44, padX: 6, padY: 4, extraSpeed: 210 },
+  [KIND.CORN]: { w: 36, h: 42, padX: -4, padY: -4 },
+  [KIND.FEATHER]: { w: 38, h: 36, padX: -4, padY: -4 },
+  [KIND.WISHBONE]: { w: 40, h: 40, padX: -4, padY: -4 },
 };
+
+export const STAGE_RANGES = {
+  farmyard: { from: 0, to: 400 },
+  barn: { from: 400, to: 700 },
+  kitchen: { from: 700, to: 1000 },
+};
+
+export const HIDE = { radius: 130, duration: 2.6, farmerSearchTime: 2.2 };
+export const CALLOUT = { size: 64, duration: 1.4 };
+export const EFFECTS = { shakeHit: 0.34, shakeCaught: 0.36 };
 
 export const SKY_STOPS = {
   day: { top: [64, 126, 178], mid: [228, 162, 92], low: [252, 212, 134], sun: [255, 232, 148] },
@@ -157,6 +170,11 @@ export const PALETTE = {
   accent: '#f7c548',
   danger: '#ff4949',
   safe: '#59c96b',
+  kitchenWall: '#7a3b22',
+  kitchenTile: '#e8d9b0',
+  kitchenTileDark: '#c9b183',
+  kitchenGlow: '#ff7a1a',
+  tableWood: '#6e4520',
 };
 
 export const FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif';

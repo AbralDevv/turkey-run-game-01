@@ -1,5 +1,6 @@
 // Pure WebAudio synthesizer: gobble, footsteps, jump whoosh, slide, pickup chimes,
-// oven sizzle, farmer shout, shield break, caught horn, win fanfare, and mute toggle.
+// oven sizzle, farmer shout, shield break, caught horn, win fanfare, hide rustle,
+// spotted sting, and mute toggle.
 import { createRandom } from './random.js';
 
 export function createAudio() {
@@ -143,6 +144,17 @@ export function createAudio() {
     noise('bandpass', 2200, 1400, 3, 0.16, 0.14, 0.07);
   }
 
+  function hideRustle() {
+    noise('bandpass', 1400, 500, 1.2, 0.22, 0.24);
+    noise('bandpass', 900, 300, 1.0, 0.18, 0.16, 0.08);
+  }
+
+  function spottedSting() {
+    tone('square', 880, 880, 0.09, 0.2, 0);
+    tone('square', 622, 622, 0.09, 0.2, 0.09);
+    tone('square', 466, 440, 0.22, 0.22, 0.18);
+  }
+
   function shieldBreak() {
     tone('sine', 1200, 600, 0.18, 0.24, 0);
     tone('triangle', 900, 420, 0.22, 0.2, 0.05);
@@ -205,6 +217,8 @@ export function createAudio() {
     sizzle,
     shieldBreak,
     farmerShout,
+    hideRustle,
+    spottedSting,
     winFanfare,
     caught,
     toggleMute,

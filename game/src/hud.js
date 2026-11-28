@@ -1,6 +1,9 @@
-// Heads-up display: score, distance progress to the forest gate, 3 heart lives + shield,
-// FARMER proximity danger meter, speed burst meter, speed readout, and mute/pause badges.
+// Heads-up display: score, distance progress to the forest gate, 3 heart lives +
+// shield, FARMER proximity danger meter (thick, turns red under 2m), speed burst
+// meter, named STAGE pill (FARMYARD / BARN / KITCHEN), HIDE prompt, mute/pause badges.
 import { FARMER, FIELD, FONT, GOAL_METERS, LIVES, PALETTE, PX_PER_METER, TURKEY } from './config.js';
+import { stageFor } from './stages.js';
+import { canHide } from './hide.js';
 
 export function roundRect(ctx, x, y, w, h, r) {
   ctx.beginPath();
@@ -47,6 +50,40 @@ function drawPill(ctx, x, y, w, h, border) {
   ctx.stroke();
 }
 
+export function drawStagePill(ctx, state) {
+  const stage = stageFor(state.distance);
+  const cx = FIELD.width / 2;
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `900 15px ${FONT}`;
+  ctx.fillStyle = stage.kitchen ? PALETTE.kitchenGlow : PALETTE.accent;
+  ctx.fillText(`${stage.name}  ·  STAGE ${state.level}`, cx, 34);
+  ctx.restore();
+}
+
+export function drawHidePrompt(ctx, state) {
+  if (!state || !state.turkey || !canHide(state.turkey, state.entities)) return;
+  const w = 340;
+  const x = (FIELD.width - w) / 2;
+  const y = FIELD.groundY - 168;
+  const pulse = 0.75 + 0.25 * Math.sin(state.elapsed * 6);
+  ctx.save();
+  ctx.globalAlpha = pulse;
+  roundRect(ctx, x, y, w, 44, 12);
+  ctx.fillStyle = 'rgba(24, 18, 32, 0.85)';
+  ctx.fill();
+  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = PALETTE.wishbone;
+  ctx.stroke();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `900 20px ${FONT}`;
+  ctx.fillStyle = PALETTE.wishbone;
+  ctx.fillText('HIDE!  [↓]  dive into the haystack', x + w / 2, y + 23);
+  ctx.restore();
+}
+
 export function drawHud(ctx, state, muted) {
   ctx.save();
   ctx.textBaseline = 'middle';
@@ -70,19 +107,22 @@ export function drawHud(ctx, state, muted) {
   ctx.fillStyle = state.turkey.bursting ? PALETTE.wishbone : '#d9e4f2';
   ctx.fillText(`${kmh} km/h`, 254, 54);
 
-  // Center: Distance + Gate Progress
+  // Center: Distance + Gate Progress + named stage
   const cx = FIELD.width / 2;
   drawPill(ctx, cx - 220, 16, 440, 56);
   const dist = Math.floor(state.distance);
   const pct = Math.min(1, state.distance / GOAL_METERS);
+  const stage = stageFor(state.distance);
+  // OUTCOME_ESCAPED = 2: at the gate the pill reads FOREST GATE, not KITCHEN.
+  const stageLabel = state.outcome === 2 ? 'FOREST GATE' : `${stage.name} · FOREST GATE`;
   ctx.textAlign = 'left';
   ctx.font = `800 18px ${FONT}`;
   ctx.fillStyle = PALETTE.text;
   ctx.fillText(`${dist} / ${GOAL_METERS} m`, cx - 202, 34);
   ctx.textAlign = 'right';
-  ctx.font = `700 13px ${FONT}`;
-  ctx.fillStyle = PALETTE.accent;
-  ctx.fillText(`STAGE ${state.level} · FOREST GATE`, cx + 202, 34);
+  ctx.font = `900 15px ${FONT}`;
+  ctx.fillStyle = stage.kitchen ? PALETTE.kitchenGlow : PALETTE.accent;
+  ctx.fillText(stageLabel, cx + 202, 34);
 
   const barX = cx - 202;
   const barY = 52;
@@ -92,10 +132,9 @@ export function drawHud(ctx, state, muted) {
   ctx.fill();
   if (pct > 0) {
     roundRect(ctx, barX, barY, Math.max(10, barW * pct), 10, 5);
-    ctx.fillStyle = PALETTE.accent;
+    ctx.fillStyle = stage.kitchen ? PALETTE.kitchenGlow : PALETTE.accent;
     ctx.fill();
   }
-  // Mini forest gate marker at bar end
   ctx.fillStyle = '#5ab85c';
   ctx.beginPath();
   ctx.moveTo(barX + barW - 4, barY - 4);
@@ -131,54 +170,57 @@ export function drawHud(ctx, state, muted) {
     ctx.stroke();
   }
 
-  // Second row left: FARMER proximity meter
+  // Second row left: FARMER proximity meter — thick, red under 2m gap
   const gap = state.farmer.gap;
   const danger = gap < FARMER.dangerGap;
   const warn = gap < FARMER.warnGap;
   const pulse = danger && Math.floor(state.elapsed * 10) % 2 === 0;
-  drawPill(ctx, 20, 82, 250, 40, danger ? PALETTE.danger : warn ? '#f59f3d' : null);
+  drawPill(ctx, 20, 82, 250, 44, danger ? PALETTE.danger : warn ? '#f59f3d' : null);
   ctx.textAlign = 'left';
-  ctx.font = `800 13px ${FONT}`;
+  ctx.font = `900 14px ${FONT}`;
   ctx.fillStyle = pulse ? '#fff' : danger ? PALETTE.danger : warn ? '#f5b041' : PALETTE.text;
-  ctx.fillText('FARMER', 34, 96);
+  ctx.fillText('FARMER', 34, 97);
   ctx.textAlign = 'right';
-  ctx.fillText(danger ? 'RIGHT BEHIND!' : warn ? 'CLOSING IN!' : `${Math.round(gap)}m GAP`, 256, 96);
+  ctx.fillText(danger ? 'RIGHT BEHIND!' : warn ? 'CLOSING IN!' : `${Math.round(gap)}m GAP`, 256, 97);
 
   const fBarX = 34;
-  const fBarY = 107;
+  const fBarY = 110;
   const fBarW = 222;
-  roundRect(ctx, fBarX, fBarY, fBarW, 8, 4);
+  roundRect(ctx, fBarX, fBarY, fBarW, 12, 6);
   ctx.fillStyle = 'rgba(255,255,255,0.16)';
   ctx.fill();
   const closeness = Math.max(0.06, 1 - gap / FARMER.maxGap);
-  roundRect(ctx, fBarX, fBarY, fBarW * closeness, 8, 4);
+  roundRect(ctx, fBarX, fBarY, fBarW * closeness, 12, 6);
   ctx.fillStyle = danger ? PALETTE.danger : warn ? '#f59f3d' : PALETTE.safe;
   ctx.fill();
 
   // Second row right: BURST meter
   const burstPct = state.turkey.burst / TURKEY.burstMax;
-  drawPill(ctx, FIELD.width - 270, 82, 250, 40, state.turkey.bursting ? PALETTE.wishbone : null);
+  drawPill(ctx, FIELD.width - 270, 82, 250, 44, state.turkey.bursting ? PALETTE.wishbone : null);
   ctx.textAlign = 'left';
   ctx.font = `800 13px ${FONT}`;
   ctx.fillStyle = state.turkey.bursting ? PALETTE.wishbone : PALETTE.text;
-  ctx.fillText('BURST [SHIFT]', FIELD.width - 256, 96);
+  ctx.fillText('BURST [SHIFT]', FIELD.width - 256, 97);
   ctx.textAlign = 'right';
   ctx.fillStyle = PALETTE.muted;
-  ctx.fillText(`${Math.round(state.turkey.burst)}%`, FIELD.width - 34, 96);
+  ctx.fillText(`${Math.round(state.turkey.burst)}%`, FIELD.width - 34, 97);
 
   const bBarX = FIELD.width - 256;
-  const bBarY = 107;
+  const bBarY = 110;
   const bBarW = 222;
-  roundRect(ctx, bBarX, bBarY, bBarW, 8, 4);
+  roundRect(ctx, bBarX, bBarY, bBarW, 12, 6);
   ctx.fillStyle = 'rgba(255,255,255,0.16)';
   ctx.fill();
   if (burstPct > 0) {
-    roundRect(ctx, bBarX, bBarY, Math.max(8, bBarW * burstPct), 8, 4);
+    roundRect(ctx, bBarX, bBarY, Math.max(8, bBarW * burstPct), 12, 6);
     ctx.fillStyle = state.turkey.bursting ? PALETTE.wishbone : '#f29938';
     ctx.fill();
   }
 
-  // Subtle top-center bottom hint for pause & mute
+  // Hide prompt (only when a haystack is in reach)
+  drawHidePrompt(ctx, state);
+
+  // Subtle hint for pause & mute
   ctx.textAlign = 'center';
   ctx.font = `600 12px ${FONT}`;
   ctx.fillStyle = 'rgba(250, 243, 230, 0.72)';
